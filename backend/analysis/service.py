@@ -71,7 +71,7 @@ def run_analysis(session: Session, task_type: str, input_path: str, parameters: 
 
 def work_analysis_once(session: Session) -> AnalysisTask | None:
     task = session.scalar(
-        select(AnalysisTask).where(AnalysisTask.status == TaskStatus.QUEUED)
+        select(AnalysisTask).where(AnalysisTask.status == TaskStatus.QUEUED, AnalysisTask.task_type.in_(list(RUNNERS)))
         .order_by(AnalysisTask.created_at).limit(1)
     )
     if not task:

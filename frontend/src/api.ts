@@ -41,6 +41,6 @@ export const api = {
   runClassification: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/classification', { method: 'POST', body: JSON.stringify(payload) }),
   runClustering: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/clustering', { method: 'POST', body: JSON.stringify(payload) }),
   runReduction: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/reduction', { method: 'POST', body: JSON.stringify(payload) }),
-  getAnalysis: (id: string) => request<AnalysisEnvelope>(`/api/analysis/${encodeURIComponent(id)}`),
+  getAnalysis: (id: string, graph = false) => request<AnalysisEnvelope>(graph ? `/api/graph/tasks/${encodeURIComponent(id)}` : `/api/analysis/${encodeURIComponent(id)}`),
   resolveUrl: (url: string) => /^https?:\/\//.test(url) ? url : `${API_BASE}${url.startsWith('/') ? '' : '/'}${url}`,
 }

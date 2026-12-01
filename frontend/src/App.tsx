@@ -1,5 +1,6 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
+import { GraphCards, GraphStatus, GraphSuggestions } from './GraphExperience'
 import { questionPreview, questionTurns, readingTurn, upsertAnalysis, type ChatEntry } from './history'
 import type { AnalysisEnvelope, Artifact, DimensionScore, DispositionItem, Rule, RuleSet, Task, TaskResult } from './types'
 
@@ -100,6 +101,8 @@ export default function App() {
   const turnList = useRef<HTMLDivElement>(null)
   const [activeTurn, setActiveTurn] = useState<number>()
   const [turnPreview, setTurnPreview] = useState<{ content: string; top: number }>()
+  const [promptUser, setPromptUser] = useState<number>()
+  const [promptTopic, setPromptTopic] = useState('Drama')
   const turns = useMemo(() => questionTurns(history), [history])
   const taskId = task ? taskIdOf(task) : undefined
   const activeTaskId = analysis?.id ?? taskId
@@ -111,6 +114,12 @@ export default function App() {
   const pendingCopy = taskId && task && TERMINAL.has(task.status) ? '正在思考…' : '正在解析并创建任务…'
 
   useEffect(() => { api.getDefaultRules().then(setRules).catch(() => {}) }, [])
+  useEffect(() => {
+    const user = analysis?.parameters?.user_id
+    const topic = analysis?.parameters?.topic
+    if (typeof user === 'number' && user > 0) setPromptUser(user)
+    if (typeof topic === 'string' && topic.trim()) setPromptTopic(topic)
+  }, [analysis?.parameters])
   useEffect(() => {
     if (followStream.current) streamEnd.current?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' })
   }, [history.length, submitting, task?.status, analysis?.status, result, error])
@@ -197,7 +206,7 @@ export default function App() {
       if (polling) return
       polling = true
       try {
-        const next = await api.getAnalysis(analysis.id)
+        const next = await api.getAnalysis(analysis.id, analysis.task_type.startsWith('graph_'))
         if (!live) return
         setAnalysis(next)
         setHistory(current => upsertAnalysis(current, next))
@@ -290,16 +299,17 @@ export default function App() {
 
   return <div className={`workspace ${panelOpen ? 'panel-open' : 'panel-closed'}`}>
     <header className="topbar">
-      <div className="brand"><span className="brand-mark">M</span><div><b>MovieLens</b><span>质量工作台</span></div></div>
+      <div className="brand"><span className="brand-mark">M</span><div><b>MovieLens</b><span>电影分析工作台</span></div></div>
       <div className="top-context"><span className={`status-light ${failed ? 'bad' : running ? 'busy' : ''}`} />{running ? '任务处理中' : failed ? '任务异常' : '数据治理助手'}</div>
       <button className="icon-button panel-button" type="button" onClick={() => setPanelOpen(value => !value)} aria-expanded={panelOpen} aria-controls="resource-panel" aria-label={panelOpen ? '收起资源面板' : '展开资源面板'}><Icon name="panel" /></button>
     </header>
 
     <main ref={conversation} className="conversation" aria-label="任务对话工作区">
+      <GraphStatus onPrompt={setPrompt} />
       <div ref={stream} className="chat-stream">
         <section className="welcome assistant-message">
           <div className="avatar"><Icon name="spark" /></div>
-          <div className="message-body"><p className="message-label">治理助手</p><h1>从一句清晰的要求开始。</h1><p>我会执行 MovieLens 数据清洗，跟踪任务进度，并将图表、规则与结果文件整理到右侧资源面板。</p></div>
+          <div className="message-body"><p className="message-label">MovieLens Agent</p><h1>从数据出发，探索电影之间的联系。</h1><p>浏览知识图谱，或选择一个问题，在下方修改后发送。推荐、社区和节点排序都来自实际调用。</p><GraphSuggestions onPrompt={text=>{setPrompt(text);document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}} /></div>
         </section>
 
         {history.map((entry, index) => entry.role === 'analysis'
@@ -340,6 +350,7 @@ export default function App() {
 
       <div className="composer-wrap">
         <form className="composer" onSubmit={submit}>
+          <GraphSuggestions compact disabled={running} currentUser={promptUser} currentTopic={promptTopic} onPrompt={text => {setPrompt(text);document.getElementById('prompt')?.focus()}} />
           <label className="sr-only" htmlFor="prompt">描述数据治理任务</label>
           <textarea id="prompt" value={prompt} onChange={event => setPrompt(event.target.value)} onKeyDown={submitOnShortcut} maxLength={1000} rows={2} disabled={running} placeholder="描述你要完成的数据治理工作…" />
           <button type="submit" disabled={!prompt.trim() || running} aria-label={running ? '任务处理中' : '发送任务'}>{running ? <span className="spinner" /> : <Icon name="send" />}</button>
@@ -364,7 +375,7 @@ export default function App() {
         {!task && !analysis ? <div className="resource-empty"><span><Icon name="folder" /></span><strong>尚无任务资源</strong><p>任务完成后，这里会按图表、结果文件和规则建立资源索引。</p></div> : <>
           <TreeFolder label="本次任务" node="task" level={1} open={expanded.has('task')} onToggle={toggle} />
           {expanded.has('task') && <div role="group">
-            {analysis && <TreeItem label={analysis.task_type === 'classification' ? '分类结果与模型指标' : analysis.task_type === 'clustering' ? '用户群体与画像' : '降维坐标与聚类对照'} icon="chart" level={2} active={false} onClick={() => {}} />}
+            {analysis && <TreeItem label={analysis.task_type.startsWith('graph_') ? ({graph_build:'知识图谱与来源',graph_recommendation:'推荐排序与证据',graph_mining:'电影社区与子图','graph_link-analysis':'节点重要性排序'} as Record<string,string>)[analysis.task_type] : analysis.task_type === 'classification' ? '分类结果与模型指标' : analysis.task_type === 'clustering' ? '用户群体与画像' : '降维坐标与聚类对照'} icon="chart" level={2} active={false} onClick={() => document.getElementById(`graph-result-${analysis.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />}
             {scores.length > 0 && <><TreeFolder label="图表" node="charts" level={2} open={expanded.has('charts')} onToggle={toggle} />{expanded.has('charts') && <TreeItem label="清洗前后五维对比" icon="chart" level={3} active={selection?.type === 'scores'} onClick={() => select({ type: 'scores' })} />}</>}
             {artifacts.length > 0 && <><TreeFolder label="结果文件" node="files" level={2} open={expanded.has('files')} onToggle={toggle} />{expanded.has('files') && artifacts.map((artifact, index) => { const href = artifact.download_url ?? artifact.url; return <a className="tree-row tree-link" role="treeitem" aria-level={3} style={{ '--level': 3 } as React.CSSProperties} key={artifact.id ?? `${artifact.name}-${index}`} href={href ? api.resolveUrl(href) : undefined} target={href ? '_blank' : undefined} rel="noreferrer" aria-disabled={!href} title={artifact.name}><span className="tree-spacer" /><Icon name="file" /><span className="tree-name">{artifact.name}</span></a> })}</>}
             {hasReportResources && <><TreeFolder label="规则与报告" node="rules" level={2} open={expanded.has('rules')} onToggle={toggle} />{expanded.has('rules') && <div role="group">
@@ -383,6 +394,7 @@ export default function App() {
 
 function metric(value: unknown) { return typeof value === 'number' ? value.toFixed(3) : value == null ? '不可计算' : String(value) }
 function AnalysisProgress({ analysis }: { analysis: AnalysisEnvelope }) {
+  if (analysis.task_type.startsWith('graph_')) return <GraphCards analysis={analysis} />
   const progress = Math.max(0, Math.min(100, analysis.progress ?? (analysis.status === 'succeeded' ? 100 : 0)))
   return <section className="analysis-suite analysis-progress" aria-live="polite">
     <header className="analysis-status"><div><span>ITERATION 02 · ANALYSIS</span><h2>{!TERMINAL.has(analysis.status) && '正在执行'}{analysis.task_type === 'classification' ? '评分分类' : analysis.task_type === 'clustering' ? '用户聚类' : '画像降维'}{TERMINAL.has(analysis.status) && ` · ${statusText(analysis.status)}`}</h2></div><div className="analysis-badges"><b>{statusText(analysis.status)}</b><span>{analysis.input_data_version}</span></div></header>
@@ -391,6 +403,7 @@ function AnalysisProgress({ analysis }: { analysis: AnalysisEnvelope }) {
   </section>
 }
 function AnalysisCards({ analysis }: { analysis: AnalysisEnvelope }) {
+  if (analysis.task_type.startsWith('graph_')) return <GraphCards analysis={analysis} />
   const result = analysis.result!
   return <section className="analysis-suite" aria-label="分析结果">
     <header className="analysis-status"><div><span>ITERATION 02 · ANALYSIS</span><h2>{result.task_type === 'classification' ? '评分分类预测' : result.task_type === 'clustering' ? '用户画像聚类' : '画像降维与聚类对照'}</h2></div><div className="analysis-badges"><b>{statusText(analysis.status)}</b><span>{analysis.input_data_version}</span><span>{analysis.output_version ?? result.model_version}</span></div></header>

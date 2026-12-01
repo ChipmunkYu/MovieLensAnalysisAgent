@@ -61,6 +61,17 @@ def resolve_analysis_input(session: Session, explicit: str | None) -> str:
 
 
 def call_tool(session: Session, name: str, args: dict) -> dict | list:
+    from backend.graph.service import GraphRequest, create as create_graph, ready, snapshot
+    graph_tools = {'recommend_item_cf': ('recommendation', 'item_item_cf'), 'recommend_kg_content': ('recommendation', 'kg_content'),
+                   'mine_louvain': ('mining', 'louvain'), 'mine_spectral_kmeans': ('mining', 'spectral_kmeans'),
+                   'rank_global_pagerank': ('link-analysis', 'global_pagerank'), 'rank_topic_pagerank': ('link-analysis', 'topic_pagerank')}
+    if name == 'get_kg_status':
+        return snapshot(ready(session))
+    if name == 'build_knowledge_graph':
+        return create_graph(session, 'build', GraphRequest.model_validate(args))
+    if name in graph_tools:
+        kind, algorithm = graph_tools[name]
+        return create_graph(session, kind, GraphRequest.model_validate(args | {'algorithm': algorithm}))
     if name == "create_task":
         task = create_task(
             session,
@@ -430,6 +441,17 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
     if task is not None:
         specs["inspect_current_task"] = ("只读解读当前任务，必要时读取其产物及业务源码；不创建任务", {}, [])
         specs["repeat_current_task"] = ("仅用户明确要求重新执行时，使用当前任务原输入及原参数创建一次同类型任务", {}, [])
+    graph_specs = {
+        'build_knowledge_graph': ('从成功清洗产物构建并校验训练期知识图谱', {'input_path': {'type': 'string'}}, []),
+        'get_kg_status': ('查询已校验图谱状态', {}, []),
+        'recommend_item_cf': ('用 Item-Item CF 推荐电影', {'user_id': {'type': 'integer'}, 'top_n': {'type': 'integer'}}, ['user_id']),
+        'recommend_kg_content': ('用图谱类型元路径推荐电影', {'user_id': {'type': 'integer'}, 'top_n': {'type': 'integer'}}, ['user_id']),
+        'mine_louvain': ('Louvain 电影社区发现', {}, []),
+        'mine_spectral_kmeans': ('谱 K-Means 电影社区发现', {'n_clusters': {'type': 'integer'}}, []),
+        'rank_global_pagerank': ('全局 PageRank 节点重要性', {'top_n': {'type': 'integer'}}, []),
+        'rank_topic_pagerank': ('类型主题 PageRank；必须指定真实类型', {'topic': {'type': 'string'}, 'top_n': {'type': 'integer'}}, ['topic']),
+    }
+    specs.update(graph_specs)
     for name, (description, properties, required) in specs.items():
         if name in ("predict_rating_class", "run_user_clustering", "run_dimensionality_reduction"):
             properties["input_path"]["description"] = "可选；显式输入优先，否则使用最近已验证的清洗产物，再回退 DEFAULT_INPUT_PATH。相对路径基于 DATA_DIR。"
@@ -499,6 +521,10 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
         return repeat_current_task(session, task)
     if name == "get_rules":
         return "当前默认清洗规则。", load_rules()
+    if name in graph_specs:
+        if name == 'build_knowledge_graph' and request.input_path and 'input_path' not in args:
+            args['input_path'] = request.input_path
+        return '以下为图谱工具实际返回的状态。', call_tool(session, name, args)
     if name == "create_task":
         args = TaskCreate.model_validate(cleaning_defaults | args).model_dump()
     else:
@@ -517,6 +543,36 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
 
 
 def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
+    from backend.graph.service import GraphRequest, create as create_graph, ready, snapshot
+    text = request.message.strip().rstrip('。！!')
+    if re.fullmatch(r'(?:请)?(?:构建|重建)知识图谱', text):
+        return '已创建图谱构建任务。', create_graph(session, 'build', GraphRequest(input_path=request.input_path))
+    if re.fullmatch(r'(?:查看)?(?:(?:知识)?图谱状态|知识图谱)', text):
+        try:
+            return '当前已校验的知识图谱。', snapshot(ready(session))
+        except ValueError as exc:
+            return str(exc), {'status': 'KG_NOT_READY'}
+    recommendation = re.fullmatch(r'(?:请)?(?:为|给)用户\s*(\d+)\s*推荐\s*(?:(\d+)\s*部)?(?:电影)?(?:[，,]\s*排除(恐怖片|喜剧片|动作片))?', text)
+    link = re.fullmatch(r'(?:请)?(?:分析电影节点重要性|电影重要性排序)(?:[，,]\s*主题\s*([A-Za-z -]+))?', text)
+    mining = re.fullmatch(r'(?:请)?(?:发现|分析)电影社区(?:[，,]\s*(\d+)\s*个社区)?', text)
+    kind = 'recommendation' if recommendation else 'mining' if mining else 'link-analysis' if link else None
+    if kind:
+        try:
+            parameters = {'user_id': int(recommendation[1]) if recommendation else None}
+            if recommendation:
+                parameters['top_n'] = int(recommendation[2] or 10)
+                parameters['exclude_genres'] = [{'恐怖片': 'Horror', '喜剧片': 'Comedy', '动作片': 'Action'}[recommendation[3]]] if recommendation[3] else []
+            if mining:
+                parameters['n_clusters'] = int(mining[1] or 5)
+            if link:
+                parameters['topic'] = (link[1] or 'Drama').strip()
+            return '已创建对照任务，将在同一图谱和投影上实际运行两种算法。', create_graph(session, kind, GraphRequest(**parameters))
+        except ValueError as exc:
+            return str(exc), {'status': 'DATA_UNAVAILABLE'}
+    if request.task_id:
+        graph_current = session.get(AnalysisTask, request.task_id)
+        if graph_current and graph_current.task_type.startswith('graph_'):
+            return '以下为当前图任务已登记的结果和证据；如需新实验，请发送完整任务指令。', snapshot(graph_current)
     task = None
     if request.task_id:
         task = session.get(AnalysisTask, request.task_id) or session.get(Task, request.task_id)

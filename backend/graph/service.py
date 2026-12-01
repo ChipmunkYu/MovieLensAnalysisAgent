@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import json
+
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from backend.analysis.dataset import load_dataset, split_metadata
+from backend.analysis.inputs import resolve_analysis_source, metadata_file
+from backend.config import artifact_dir, data_version
+from backend.graph.core import build, run, fingerprint
+from backend.models import AnalysisTask, TaskStatus, now
+
+
+class GraphRequest(BaseModel):
+    input_path: str | None = None
+    kg_id: str | None = None
+    algorithm: str = 'all'
+    user_id: int | None = Field(None, gt=0)
+    topic: str | None = None
+    top_n: int = Field(10, ge=1, le=100)
+    min_support: int = Field(5, ge=1, le=1000)
+    n_clusters: int = Field(5, ge=2, le=20)
+    resolution: float = Field(1, gt=0, le=10)
+    alpha: float = Field(.9, gt=0, lt=1)
+    exclude_movies: list[int] = Field(default_factory=list)
+    exclude_genres: list[str] = Field(default_factory=list)
+
+
+def snapshot(task):
+    return {'id': task.id, 'task_type': task.task_type, 'status': task.status.value, 'stage': task.stage,
+            'progress': task.progress, 'error': task.error, 'result': task.result, 'parameters': task.parameters,
+            'artifacts': [{'name': a['name'], 'download_url': f'/api/graph/tasks/{task.id}/artifacts/{a["name"]}'} for a in task.artifacts or []]}
+
+
+def ready(session, identifier=None):
+    if identifier:
+        task = session.get(AnalysisTask, identifier)
+    else:
+        task = session.scalar(select(AnalysisTask).where(AnalysisTask.task_type == 'graph_build', AnalysisTask.status == TaskStatus.SUCCESS).order_by(AnalysisTask.created_at.desc()))
+    if not task or task.task_type != 'graph_build' or task.status != TaskStatus.SUCCESS:
+        raise ValueError('KG_NOT_READY: 请先构建并校验知识图谱')
+    return task
+
+
+def create(session, kind, body):
+    if kind not in ('build', 'recommendation', 'mining', 'link-analysis'):
+        raise ValueError('unsupported graph task')
+    parameters = body.model_dump()
+    if kind != 'build':
+        kg = ready(session, body.kg_id)
+        parameters['kg_id'] = kg.id
+        if kind == 'recommendation' and body.user_id is None:
+            raise ValueError('recommendation requires user_id')
+    else:
+        from backend.agent import latest_clean_input
+        parameters['input_path'] = body.input_path or latest_clean_input(session)
+        if not parameters['input_path']:
+            raise ValueError('MISSING_DEPENDENCY: 需要已登记的成功清洗产物')
+    task = AnalysisTask(task_type='graph_' + kind, input_path=parameters.get('input_path') or '', input_data_version='pending', parameters=parameters)
+    session.add(task); session.commit(); session.refresh(task)
+    return snapshot(task)
+
+
+def execute(session, task):
+    try:
+        task.status, task.stage, task.started_at = TaskStatus.RUNNING, 'loading_data', now()
+        session.commit()
+        parameters = task.parameters
+        if task.task_type == 'graph_build':
+            source = resolve_analysis_source(task.input_path, session=session)
+            if source.version != f'{data_version()}-clean':
+                raise ValueError('MISSING_DEPENDENCY: 图谱必须使用已登记的清洗产物')
+            dataset = load_dataset(task.input_path, session=session)
+            upstream = session.scalars(select(AnalysisTask).where(AnalysisTask.status == TaskStatus.SUCCESS, AnalysisTask.task_type.in_(['classification', 'clustering', 'dimensionality_reduction']))).all()
+            compatible = [a for a in upstream if a.input_data_version == source.version and (a.result or {}).get('data_split') == split_metadata(dataset) and a.input_path == task.input_path]
+            required = {'classification', 'clustering', 'dimensionality_reduction'}
+            if required - {a.task_type for a in compatible}:
+                raise ValueError('MISSING_DEPENDENCY: 缺少同一输入与时间边界的迭代二分类、聚类或降维结果')
+            result = build(dataset, metadata_file(source.metadata, 'movies.dat'), metadata_file(source.metadata, 'users.dat'),
+                           [{'task_id': a.id, 'version': a.output_version} for a in compatible])
+            task.input_data_version = source.version
+            task.output_version = result['kg_version']
+            payload = result
+            task.result = {k: v for k, v in result.items() if k not in ('ratings', 'movies', 'users', 'anomalies')}
+        else:
+            kg_task = ready(session, parameters['kg_id'])
+            location = artifact_dir() / 'graph' / kg_task.id / 'result.json'
+            payload = json.loads(location.read_text(encoding='utf-8'))
+            content = {k: v for k, v in payload.items() if k not in ('kg_version', 'validation', 'stats')}
+            if 'kg-' + fingerprint(content) != payload.get('kg_version'):
+                raise ValueError('VERSION_MISMATCH: 图谱产物内容与登记指纹不一致')
+            if payload['kg_version'] != kg_task.output_version or not all(payload['validation'].values()):
+                raise ValueError('VERSION_MISMATCH')
+            result = run(payload, task.task_type.removeprefix('graph_'), parameters)
+            task.result = payload = result
+            task.input_data_version = kg_task.input_data_version
+            task.output_version = result['projection_version']
+        directory = artifact_dir() / 'graph' / task.id
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / 'result.json'
+        path.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+        task.artifacts = [{'name': path.name, 'path': str(path), 'size': path.stat().st_size}]
+        task.status, task.stage = TaskStatus.SUCCESS, 'publishing'
+    except ModuleNotFoundError as exc:
+        task.status, task.error = TaskStatus.FAILED, f'MISSING_DEPENDENCY: {exc}'
+    except Exception as exc:
+        task.status, task.error = TaskStatus.FAILED, str(exc)
+    task.finished_at = now(); session.commit(); session.refresh(task)
+    return task
+
+
+def work_graph_once(session):
+    task = session.scalar(select(AnalysisTask).where(AnalysisTask.status == TaskStatus.QUEUED, AnalysisTask.task_type.like('graph_%')).order_by(AnalysisTask.created_at).limit(1))
+    return execute(session, task) if task else None
