@@ -4,7 +4,7 @@ MovieLens `ratings.dat` 清洗、五维数据质量评分，以及基于清洗�
 
 ## 迭代二分析能力
 
-- 分类：Logistic Regression 与 Random Forest，对 `rating >= 4` 进行预测，返回概率及验证/测试指标。
+- 分类：Logistic Regression 与 Decision Tree，对 `rating >= 4` 进行预测，返回概率及验证/测试指标。
 - 聚类：训练期用户画像、K-Means 与 DBSCAN、噪声点、群体摘要及三类聚类指标。
 - 降维：PCA 与 SVD、二维坐标、信息保留率、资源开销和降维前后 K-Means 指标对照。
 - Agent：可直接询问“预测用户 1 是否会喜欢电影 10”“用户 1 属于哪个群体”“比较降维前后的聚类效果”。
