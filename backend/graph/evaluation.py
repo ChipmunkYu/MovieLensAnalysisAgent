@@ -3,7 +3,7 @@ import math
 from collections import Counter, defaultdict
 from itertools import combinations
 
-from backend.graph.core import projection, recommend
+from backend.graph.core import scoped_projection, recommend
 import numpy as np
 
 
@@ -50,8 +50,10 @@ def ranking_metrics(ranking, positives, k):
 
 
 def evaluate(kg, result, rows, parameters, graph=None):
-    if graph is None:
-        graph = projection(kg, parameters['min_support'])
+    kind = parameters.get('target_task', 'recommendation')
+    if any('communities' in a for a in result['results']):
+        kind = 'mining'
+    graph = scoped_projection(kg, kind, parameters, graph)
     history, high = defaultdict(set), Counter()
     popularity = Counter()
     for u, m, rating, _ in kg['ratings']:
@@ -60,6 +62,8 @@ def evaluate(kg, result, rows, parameters, graph=None):
             high[int(u)] += 1; popularity[int(m)] += 1
     allowed = {m for m in graph if m not in parameters['exclude_movies'] and not
                set(kg['movies'][str(m)]['genres']) & set(parameters['exclude_genres'])}
+    if kind == 'link-analysis' and parameters.get('topic_kind') == 'movie':
+        allowed.discard(parameters['movie_id'])
     positives, raw = defaultdict(set), defaultdict(set)
     for u, m, rating, _ in rows:
         u, m = int(u), int(m)
@@ -68,6 +72,9 @@ def evaluate(kg, result, rows, parameters, graph=None):
             if m in allowed:
                 positives[u].add(m)
     eligible = sorted(u for u in positives if positives[u] and high[u] >= 5)
+    target_user = parameters.get('user_id') if kind == 'link-analysis' and parameters.get('topic_kind') == 'user' else None
+    if target_user is not None:
+        eligible = [u for u in eligible if u == target_user]
     users = eligible[:parameters['max_users']]
     k = parameters['top_n']
     baseline = sorted(allowed, key=lambda m: (-popularity[m], m))
@@ -79,6 +86,11 @@ def evaluate(kg, result, rows, parameters, graph=None):
               'insufficient_history_users': sum(high[u] < 5 for u in raw),
               'no_candidate_positive_users': sum(not positives[u] for u in raw),
               'status': 'ready' if users else 'NO_ELIGIBLE_USERS', 'algorithms': []}
+    if target_user is not None:
+        output['cohort_scope'] = 'target_user_only'
+        output['target_user_id'] = target_user
+    if kind == 'link-analysis' and parameters.get('topic_kind') == 'movie':
+        output['interpretation'] = '固定目标电影关联榜的留出评分诊断；不是电影关联真值评价'
     for algorithm in result['results']:
         totals = Counter(); baselines = Counter(); coverage = set()
         communities = {m: c['community_id'] for c in algorithm.get('communities', []) for m in c['movies']}

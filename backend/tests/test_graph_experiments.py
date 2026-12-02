@@ -19,6 +19,13 @@ def test_known_ranking_metrics_short_lists_do_not_inflate_precision():
     assert ranking_metrics([], {1}, 10) == {'precision': 0, 'recall': 0, 'ndcg': 0}
 
 
+def test_legacy_freeze_lock_is_preserved_without_similarity_cutoff():
+    from backend.graph.service import freeze_key
+    config = {'min_support': 5, 'algorithm': 'item_item_cf'}
+    assert freeze_key(config, 'kg-test') == freeze_key(config | {'min_similarity': 0}, 'kg-test')
+    assert freeze_key(config, 'kg-test') != freeze_key(config | {'min_similarity': .2}, 'kg-test')
+
+
 def test_batch_evaluation_matches_served_recommendations(kg):
     from backend.graph.core import projection, recommend
     from backend.graph.evaluation import batch_ranker
@@ -84,6 +91,53 @@ def test_changed_training_data_rejected_before_scoring(flow):
     failed = execute(session, session.get(AnalysisTask, created['id']))
     assert failed.status == TaskStatus.FAILED
     assert 'VERSION_MISMATCH' in failed.error
+
+
+def test_mining_experiment_preserves_scope(flow, kg):
+    from backend.graph.core import run
+    from backend.graph.experiments import experiment
+    session, task, dataset = flow
+    for mid in ('1', '2', '3', '6', '7'):
+        kg['movies'][mid]['genres'].append('Action')
+    p = GraphRequest(target_task='mining', analysis_scope='genre', scope_genre='Action',
+                     min_support=1, n_clusters=2, grid=[{'resolution': 1}, {'resolution': 2}]).model_dump()
+    result = experiment(session, task, kg, 'tuning', p)
+    assert len(result['search_log']) == 2
+    assert result['selected_config']['scope_genre'] == 'Action'
+    assert result['analysis_scope']['movie_count'] == 5
+    direct = run(kg, 'mining', p)
+    assert result['projection_version'] == direct['projection_version']
+    assert result['graph_stats'] == direct['graph_stats']
+    recomputed = evaluate(kg, result, dataset.validation, result['parameters'])
+    assert recomputed == result['evaluation']
+    assert recomputed['candidate_positive_count'] == 2
+    tested = experiment(session, task, kg, 'test', result['selected_config'])
+    assert tested['analysis_scope'] == result['analysis_scope']
+    assert tested['projection_version'] == result['projection_version']
+
+
+def test_experiment_rebuilds_when_similarity_changes_and_preserves_legacy(flow, kg, monkeypatch):
+    from backend.graph.core import scoped_projection
+    from backend.graph.experiments import experiment
+    session, task, _ = flow
+    built = []
+    def track(*args, **kwargs):
+        graph = scoped_projection(*args, **kwargs)
+        built.append((graph.graph['projection_version'], graph.number_of_edges()))
+        return graph
+    monkeypatch.setattr('backend.graph.experiments.scoped_projection', track)
+    p = GraphRequest(min_support=1, grid=[{'min_similarity': .2}, {'min_similarity': .9}]).model_dump()
+    result = experiment(session, task, kg, 'tuning', p)
+    assert len(result['search_log']) == 2 and len(built) == 2
+    assert built[0][0] != built[1][0] and built[0][1] > built[1][1]
+    assert result['selected_config']['min_similarity'] in (.2, .9)
+    assert result['projection_parameters']['min_similarity'] == result['selected_config']['min_similarity']
+    legacy = p | {'grid': []}
+    del legacy['min_similarity']
+    old_result = experiment(session, task, kg, 'validation', legacy)
+    assert old_result['selected_config']['min_similarity'] == 0
+    recomputed = evaluate(kg, old_result, [[1, 6, 5, 100], [1, 7, 5, 110]], old_result['parameters'])
+    assert recomputed == old_result['evaluation']
 
 
 def test_no_eligible_users_cannot_freeze(flow):

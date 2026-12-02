@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import json
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, update
 from typing import Literal
 
 from backend.analysis.dataset import load_dataset, split_metadata
 from backend.analysis.inputs import resolve_analysis_source, metadata_file
 from backend.config import artifact_dir, data_version
-from backend.graph.core import build, run, fingerprint
+from backend.graph.core import build, run, fingerprint, analysis_scope
 from backend.models import AnalysisTask, GraphTestLock, TaskStatus, now
 
 
@@ -21,20 +21,34 @@ class GraphRequest(BaseModel):
     input_path: str | None = None
     kg_id: str | None = None
     algorithm: str = 'all'
+    analysis_scope: Literal['all', 'genre'] = 'all'
+    scope_genre: str | None = None
     user_id: int | None = Field(None, gt=0)
+    movie_id: int | None = Field(None, gt=0)
     topic: str | None = None
-    topic_kind: Literal['genre', 'community'] = 'genre'
+    topic_kind: Literal['genre', 'community', 'movie', 'user'] = 'genre'
     community_task_id: str | None = None
     community_id: int = Field(0, ge=0)
     community_algorithm: str = 'louvain'
     topic_seeds: list[int] = Field(default_factory=list)
     top_n: int = Field(10, ge=1, le=100)
-    min_support: int = Field(5, ge=1, le=1000)
+    min_support: int = Field(10, ge=1, le=1000)
+    min_similarity: float = Field(.2, ge=0, le=1, allow_inf_nan=False)
     n_clusters: int = Field(5, ge=2, le=20)
     resolution: float = Field(1, gt=0, le=10)
     alpha: float = Field(.9, gt=0, lt=1)
     exclude_movies: list[int] = Field(default_factory=list)
     exclude_genres: list[str] = Field(default_factory=list)
+
+    @model_validator(mode='after')
+    def validate_scope(self):
+        scope = analysis_scope(self.model_dump())
+        self.scope_genre = scope['genre']
+        if self.topic_kind == 'movie' and self.movie_id is None:
+            raise ValueError('电影关联分析需要 movie_id')
+        if self.topic_kind == 'user' and self.user_id is None:
+            raise ValueError('用户关联分析需要 user_id')
+        return self
 
 
 def snapshot(task):
@@ -44,7 +58,10 @@ def snapshot(task):
 
 
 def freeze_key(parameters, kg_version):
-    return fingerprint({k: v for k, v in parameters.items() if k not in ('source_task_id', 'grid', 'evaluation_split', 'kg_id')} | {'kg_version': kg_version})
+    config = {k: v for k, v in parameters.items() if k not in ('source_task_id', 'grid', 'evaluation_split', 'kg_id')}
+    if config.get('min_similarity') == 0:
+        config.pop('min_similarity')  # Same semantics and final-test lock as historical configurations.
+    return fingerprint(config | {'kg_version': kg_version})
 
 
 def ready(session, identifier=None):

@@ -2,7 +2,7 @@ import time
 import tracemalloc
 import numpy as np
 from backend.analysis.dataset import load_dataset
-from backend.graph.core import fingerprint, run, projection
+from backend.graph.core import fingerprint, run, scoped_projection
 from backend.graph.evaluation import evaluate
 
 
@@ -12,15 +12,16 @@ def experiment(session, kg_task, kg, phase, parameters, progress=None):
             dataset.t2 != kg['source']['t2'] or not np.array_equal(dataset.train, np.asarray(kg['ratings']))):
         raise ValueError('VERSION_MISMATCH: 原评分或时间边界已改变')
     p = dict(parameters)
+    p.setdefault('min_similarity', 0)  # Historical configurations had no strength cutoff.
     p['evaluation_split'] = 'test' if phase == 'test' else 'validation'
     rows = dataset.test if phase == 'test' else dataset.validation
-    grid = p.get('grid') or ([{'min_support': m} for m in (3, 5, 10)] if phase == 'tuning' else [{}])
-    if any(set(c) - {'algorithm', 'min_support', 'n_clusters', 'resolution', 'alpha'} for c in grid):
+    grid = p.get('grid') or ([{'min_support': m} for m in (10, 20, 30)] if phase == 'tuning' else [{}])
+    if any(set(c) - {'algorithm', 'min_support', 'min_similarity', 'n_clusters', 'resolution', 'alpha'} for c in grid):
         raise ValueError('调参不能更改评价队列或版本')
     from backend.graph.service import GraphRequest
     trace, best, best_key = [], None, None
     started = time.perf_counter(); tracemalloc.start()
-    graph, support = None, None
+    graph, projection_key = None, None
     try:
         for index, override in enumerate(grid):
             if progress:
@@ -36,12 +37,13 @@ def experiment(session, kg_task, kg, phase, parameters, progress=None):
                         raise ValueError('INSUFFICIENT_HISTORY')
                     config['user_id'] = candidates[0]
                 ranking_config = config | ({'top_n': len(kg['movies'])} if p['target_task'] == 'link-analysis' else {})
-                if support != config['min_support']:
+                key = (config['min_support'], config['min_similarity'])
+                if projection_key != key:
                     graph = None
                     import gc
                     gc.collect()
-                    graph = projection(kg, config['min_support'])
-                    support = config['min_support']
+                    graph = scoped_projection(kg, p['target_task'], config)
+                    projection_key = key
                 result = run(kg, p['target_task'], ranking_config, graph)
                 evaluation = evaluate(kg, result, rows, config, graph)
                 result.update(parameters=config, evaluation=evaluation, evaluation_status=evaluation['status'],

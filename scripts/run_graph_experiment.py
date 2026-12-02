@@ -31,7 +31,7 @@ def main():
             return task
         kinds = ['recommendation', 'mining', 'link-analysis'] if args.kind == 'all' else [args.kind]
         for kind in kinds:
-            key, values = ('resolution', [.5, 1, 2]) if kind == 'mining' else ('alpha', [.8, .9, .95]) if kind == 'link-analysis' else ('min_support', [3, 5, 10])
+            key, values = ('resolution', [.5, 1, 2]) if kind == 'mining' else ('alpha', [.8, .9, .95]) if kind == 'link-analysis' else ('min_support', [10, 20, 30])
             if args.resume:
                 from sqlalchemy import select
                 from backend.models import TaskStatus
@@ -48,7 +48,7 @@ def main():
                 if matching:
                     print(json.dumps({'phase':'resume','target_task':kind,'status':'already_completed_no_retest'}),flush=True)
                     continue
-            key, values = ('resolution', [.5, 1, 2]) if kind == 'mining' else ('alpha', [.8, .9, .95]) if kind == 'link-analysis' else ('min_support', [3, 5, 10])
+            key, values = ('resolution', [.5, 1, 2]) if kind == 'mining' else ('alpha', [.8, .9, .95]) if kind == 'link-analysis' else ('min_support', [10, 20, 30])
             task = dispatch('tuning', GraphRequest(kg_id=kg.id, target_task=kind, max_users=args.max_users,
                                                    topic='Drama', grid=[{key: value} for value in values]))
             if args.final_test:

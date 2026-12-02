@@ -64,6 +64,133 @@ def test_projection_and_failure_states(kg):
         run(kg, 'mining', parameters | {'min_support': 100})
 
 
+def test_projection_requires_both_support_and_similarity_and_versions_them():
+    from backend.graph.core import fingerprint, scoped_projection
+    histories = {1: list(range(1, 51)),
+                 2: list(range(1, 11)) + list(range(51, 91)),
+                 3: list(range(1, 10)) + list(range(91, 132)),
+                 4: list(range(1, 11)) + list(range(132, 222))}
+    kg = {'kg_version': 'threshold-test',
+          'movies': {str(mid): {'genres': ['Drama']} for mid in histories},
+          'ratings': [[user, mid, 5, 1] for mid, users in histories.items() for user in users]}
+    request = GraphRequest()
+    assert (request.min_support, request.min_similarity) == (10, .2)
+    graph = projection(kg)
+    assert graph[1][2] == {'weight': .2, 'support': 10}  # Both exact boundaries are inclusive.
+    assert not graph.has_edge(1, 3)  # Only nine shared users.
+    assert not graph.has_edge(1, 4)  # Ten shared users, but similarity below .2.
+    assert projection(kg, 10, 0).has_edge(1, 4)
+    assert not projection(kg, 10, 0).has_edge(1, 3)
+    assert projection(kg, 9, 0).has_edge(1, 3)
+    changed = scoped_projection(kg, 'mining', request.model_dump() | {'min_similarity': .21}, graph)
+    assert not changed.has_edge(1, 2)
+    assert changed.graph['projection_version'] != graph.graph['projection_version']
+    assert graph.has_edge(1, 2)  # Rebuilding does not mutate the supplied projection.
+    legacy = scoped_projection(kg, 'mining', {'min_support': 5})
+    assert legacy.graph['projection_version'] == 'proj-' + fingerprint(['threshold-test', 'corating-cosine-v1', 5])
+    assert legacy.has_edge(1, 3)
+    for invalid in (-.1, 1.1, float('nan'), float('inf')):
+        with pytest.raises(ValueError):
+            GraphRequest(min_similarity=invalid)
+
+
+def test_representative_subgraph_covers_communities_and_preserves_real_edges():
+    import copy
+    import networkx as nx
+    from backend.graph.core import community_subgraph
+
+    graph, communities = nx.Graph(), []
+    for index, size in enumerate((14, 12, 10, 8, 2, 1)):
+        movies = list(range(100 * (index + 1), 100 * (index + 1) + size))
+        graph.add_nodes_from(movies)
+        graph.add_weighted_edges_from((movies[-1], n, 2) for n in movies[:-1])
+        communities.append({'community_id': index, 'movies': movies})
+    # External popularity must not change ranking by INTERNAL connection strength.
+    graph.add_edge(100, 200, weight=100, support=17)
+    graph.add_node(999)
+    before = copy.deepcopy((nx.node_link_data(graph), communities))
+    sample = community_subgraph(graph, communities)
+    nodes = set(sample['nodes'])
+    assert len(sample['nodes']) == len(nodes) == 30
+    assert [len(nodes & set(c['movies'])) for c in communities] == [7, 7, 7, 7, 2, 0]
+    assert sample['nodes'][:5] == [113, 211, 309, 407, 500]
+    expected_edges = {(min(a, b), max(a, b)): d for a, b, d in graph.subgraph(nodes).edges(data=True)}
+    assert {(e['source'], e['target']): {k: v for k, v in e.items() if k not in ('source', 'target')}
+            for e in sample['edges']} == expected_edges
+    assert any(e['source'] == 100 and e['target'] == 200 and e['support'] == 17 for e in sample['edges'])
+    assert sample['sampling']['selected_community_ids'] == [0, 1, 2, 3, 4]
+    assert sample['sampling']['total_nodes'] == len(graph)
+    assert sample['sampling']['total_communities'] == 6
+    assert (nx.node_link_data(graph), communities) == before
+    reversed_graph = nx.Graph()
+    reversed_graph.add_nodes_from(reversed(list(graph)))
+    reversed_graph.add_edges_from(reversed(list(graph.edges(data=True))))
+    assert community_subgraph(reversed_graph, list(reversed(communities))) == sample
+    small = community_subgraph(graph, communities[-2:])
+    assert set(small['nodes']) == {500, 501, 600}
+    assert community_subgraph(nx.Graph(), [])['nodes'] == []
+
+
+def test_display_sampling_does_not_change_community_results_or_metrics(kg, monkeypatch):
+    parameters = GraphRequest(min_support=1, n_clusters=2).model_dump()
+    with monkeypatch.context() as context:
+        context.setattr('backend.graph.core.community_subgraph', lambda *args: {'nodes': [], 'edges': []})
+        baseline = run(kg, 'mining', parameters)
+    result = run(kg, 'mining', parameters)
+    for expected, actual in zip(baseline['results'], result['results']):
+        assert actual['communities'] == expected['communities']
+        assert actual['metrics'] == expected['metrics']
+        assert actual['isolates'] == expected['isolates']
+        assert len(actual['subgraph']['nodes']) == 8
+        assert actual['subgraph']['sampling']['total_communities'] == len(actual['communities'])
+
+
+@pytest.fixture
+def mixed_kg(kg):
+    for mid in ('1', '2', '3', '6', '7'):
+        kg['movies'][mid]['genres'].append('Action')
+    return kg
+
+
+def test_mining_scope_is_induced_shared_and_does_not_mutate(mixed_kg):
+    from backend.graph.core import scoped_projection
+    before = json.dumps(mixed_kg, sort_keys=True)
+    graph = projection(mixed_kg, 1)
+    version = graph.graph['projection_version']
+    p = GraphRequest(min_support=1, n_clusters=2).model_dump()
+    all_result = run(mixed_kg, 'mining', p, graph)
+    scoped = p | {'analysis_scope': 'genre', 'scope_genre': 'Action'}
+    result = run(mixed_kg, 'mining', scoped, graph)
+    expected = {1, 2, 3, 6, 7}
+    assert len(all_result['results']) == len(result['results']) == 2
+    assert result['analysis_scope'] == {'kind': 'genre', 'genre': 'Action', 'movie_count': 5}
+    assert result['graph_stats'] == {'nodes': 5, 'edges': 10}
+    for algorithm in result['results']:
+        assert {m for c in algorithm['communities'] for m in c['movies']} == expected
+        assert set(algorithm['subgraph']['nodes']) == expected
+    assert result['projection_version'] != all_result['projection_version'] == version
+    filtered = scoped_projection(mixed_kg, 'mining', scoped, graph)
+    assert run(mixed_kg, 'mining', scoped, filtered)['projection_version'] == result['projection_version']
+    assert len(graph) == 8 and graph.graph['projection_version'] == version
+    assert json.dumps(mixed_kg, sort_keys=True) == before
+    assert GraphRequest(scope_genre='Action').scope_genre is None
+    for invalid in ({'scope_genre': None}, {'scope_genre': 'Unknown'}, {'analysis_scope': 'invalid'}):
+        with pytest.raises(ValueError, match='范围'):
+            run(mixed_kg, 'mining', scoped | invalid)
+        with pytest.raises(ValueError):
+            GraphRequest.model_validate(scoped | invalid)
+    with pytest.raises(ValueError, match='没有电影'):
+        run(mixed_kg, 'mining', scoped | {'scope_genre': 'Western'})
+    with pytest.raises(ValueError, match='没有有效边'):
+        run(mixed_kg, 'mining', scoped | {'min_support': 100})
+    with pytest.raises(ValueError, match='必须小于.*节点数'):
+        run(mixed_kg, 'mining', scoped | {'n_clusters': 5})
+    for kind in ('recommendation', 'link-analysis'):
+        other = run(mixed_kg, kind, scoped | {'user_id': 1, 'topic': 'Drama'})
+        assert other['graph_stats']['nodes'] == 8
+        assert other['projection_version'] == version
+
+
 def test_tasks_pin_graph_and_reject_tampered_artifacts(tmp_path, monkeypatch, kg):
     from sqlalchemy.orm import Session
     from backend.db import Base, make_engine

@@ -72,6 +72,10 @@ def call_tool(session: Session, name: str, args: dict) -> dict | list:
         return snapshot(ready(session))
     if name == 'build_knowledge_graph':
         return create_graph(session, 'build', GraphRequest.model_validate(args))
+    if name == 'analyze_movie_links':
+        if args.get('topic_kind') not in ('movie', 'user'):
+            raise ValueError('关联分析需要 movie 或 user 目标类型')
+        return create_graph(session, 'link-analysis', GraphRequest.model_validate(args))
     if name in graph_tools:
         kind, algorithm = graph_tools[name]
         return create_graph(session, kind, GraphRequest.model_validate(args | {'algorithm': algorithm}))
@@ -451,8 +455,17 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
         'recommend_kg_content': ('用图谱类型元路径推荐电影', {'user_id': {'type': 'integer'}, 'top_n': {'type': 'integer'}}, ['user_id']),
         'mine_louvain': ('Louvain 电影社区发现', {}, []),
         'mine_spectral_kmeans': ('谱 K-Means 电影社区发现', {'n_clusters': {'type': 'integer'}}, []),
-        'rank_global_pagerank': ('全局 PageRank 节点重要性', {'top_n': {'type': 'integer'}}, []),
-        'rank_topic_pagerank': ('类型主题 PageRank；必须指定真实类型', {'topic': {'type': 'string'}, 'top_n': {'type': 'integer'}}, ['topic']),
+        'rank_global_pagerank': ('全局 PageRank 节点重要性', {'top_n': {'type': 'integer'}, 'alpha': {'type': 'number'}, 'min_support': {'type': 'integer'}}, []),
+        'rank_topic_pagerank': ('主题/个性化 PageRank；topic_kind 为 genre/movie/user/community，分别指定 topic/movie_id/user_id/community_task_id',
+            {'topic_kind': {'type': 'string', 'enum': ['genre', 'movie', 'user', 'community']},
+             'topic': {'type': 'string'}, 'movie_id': {'type': 'integer'}, 'user_id': {'type': 'integer'},
+             'community_task_id': {'type': 'string'}, 'community_id': {'type': 'integer'},
+             'community_algorithm': {'type': 'string'}, 'top_n': {'type': 'integer'},
+             'alpha': {'type': 'number'}, 'min_support': {'type': 'integer'}}, []),
+        'analyze_movie_links': ('围绕指定电影或用户分析关联；未指定算法时对照全局与个性化 PageRank',
+            {'topic_kind': {'type': 'string', 'enum': ['movie', 'user']}, 'movie_id': {'type': 'integer'},
+             'user_id': {'type': 'integer'}, 'algorithm': {'type': 'string', 'enum': ['all', 'global_pagerank', 'topic_pagerank']},
+             'top_n': {'type': 'integer'}, 'alpha': {'type': 'number'}, 'min_support': {'type': 'integer'}}, ['topic_kind']),
     }
     for name, description in [('validate_graph_task','在验证期评价图算法，返回真实离线指标'),('tune_graph_task','只在验证期搜索参数并记录轨迹'),('freeze_graph_config','冻结成功验证或调参结果'),('evaluate_graph_test','用冻结配置执行一次性最终测试')]:
         graph_specs[name] = (description, {'source_task_id': {'type':'string'}, 'kg_id': {'type':'string'}, 'target_task': {'type':'string'}, 'max_users': {'type':'integer'}, 'topic': {'type':'string'}}, ['source_task_id'] if name in ('freeze_graph_config','evaluate_graph_test') else ['target_task'])
@@ -518,8 +531,10 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
         raise ValueError("unexpected or missing arguments")
     for key, value in args.items():
         expected = properties[key]["type"]
-        if (expected == "integer" and type(value) is not int) or (expected == "string" and (not isinstance(value, str) or not value.strip())):
+        if (expected == "integer" and type(value) is not int) or (expected == 'number' and type(value) not in (int, float)) or (expected == "string" and (not isinstance(value, str) or not value.strip())):
             raise ValueError("invalid argument type")
+        if 'enum' in properties[key] and value not in properties[key]['enum']:
+            raise ValueError('invalid argument choice')
     if name == "inspect_current_task":
         return followup_via_model(task, request.message), task_snapshot(task)
     if name == "repeat_current_task":
@@ -559,8 +574,9 @@ def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
             return str(exc), {'status': 'KG_NOT_READY'}
     recommendation = re.fullmatch(r'(?:请)?(?:为|给)用户\s*(\d+)\s*推荐\s*(?:(\d+)\s*部)?(?:电影)?(?:[，,]\s*排除(恐怖片|喜剧片|动作片))?', text)
     link = re.fullmatch(r'(?:请)?(?:分析电影节点重要性|电影重要性排序)(?:[，,]\s*主题\s*([A-Za-z -]+))?', text)
+    target_link = re.fullmatch(r'(?:请)?围绕(电影|用户)\s*(\d+)\s*(?:分析关联电影|分析电影关联|分析关联)(?:[，,]\s*返回\s*(\d+)\s*部)?', text)
     mining = re.fullmatch(r'(?:请)?(?:发现|分析)电影社区(?:[，,]\s*(\d+)\s*个社区)?', text)
-    kind = 'recommendation' if recommendation else 'mining' if mining else 'link-analysis' if link else None
+    kind = 'recommendation' if recommendation else 'mining' if mining else 'link-analysis' if link or target_link else None
     if kind:
         try:
             parameters = {'user_id': int(recommendation[1]) if recommendation else None}
@@ -571,6 +587,10 @@ def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
                 parameters['n_clusters'] = int(mining[1] or 5)
             if link:
                 parameters['topic'] = (link[1] or 'Drama').strip()
+            if target_link:
+                target_kind = 'movie' if target_link[1] == '电影' else 'user'
+                parameters.update(topic_kind=target_kind, top_n=int(target_link[3] or 10))
+                parameters[target_kind + '_id'] = int(target_link[2])
             return '已创建对照任务，将在同一图谱和投影上实际运行两种算法。', create_graph(session, kind, GraphRequest(**parameters))
         except ValueError as exc:
             return str(exc), {'status': 'DATA_UNAVAILABLE'}
@@ -591,9 +611,9 @@ def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
             if changed and graph_current.task_type in ('graph_recommendation','graph_link-analysis'):
                 parameters = dict(graph_current.parameters or {}) | {'top_n': int(changed[1])}
                 return '已沿用原图谱和参数创建新实验。', create_graph(session, graph_current.task_type.removeprefix('graph_'), GraphRequest.model_validate(parameters))
-            if graph_current.result and model_configured() and any(word in text for word in ('为什么','依据','解释','指标','差异','含义')):
+            if graph_current.result and model_configured() and any(word in text for word in ('为什么','依据','解释','指标','差异','含义','特点','特征','摘要','概括','年代','类型分布','评分分布')):
                 saved = graph_current.result
-                evidence = {key: saved.get(key) for key in ('kg_version','projection_version','parameters','evaluation','selected_config','selection_reason','resources')}
+                evidence = {key: saved.get(key) for key in ('kg_version','projection_version','parameters','link_context','evaluation','selected_config','selection_reason','resources')}
                 evidence['results'] = []
                 for item in saved.get('results', []):
                     sample = {key: value for key, value in item.items() if key not in ('ranking','communities','subgraph')}
@@ -604,7 +624,7 @@ def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
                     response = httpx.post(os.environ['MODEL_BASE_URL'].rstrip('/') + '/chat/completions',
                         headers={'Authorization': f"Bearer {os.environ['MODEL_API_KEY']}"}, timeout=30,
                         json={'model':os.environ['MODEL_NAME'], 'thinking':{'type':'disabled'}, 'messages':[
-                            {'role':'system','content':'只解释已登记的图任务证据，不执行操作。不编造未生成指标；摘要未包含的信息明确说明。区分验证和测试，结构重要性不等于质量，相关性不等于因果。'},
+                            {'role':'system','content':'只解释已登记的图任务证据，不执行操作。不编造未生成指标；摘要未包含的信息明确说明。区分验证和测试，结构重要性不等于质量，相关性不等于因果。社区特点以 statistics 和 community_summary_method 为依据：多标签类型占比之和可超过100%，年代占比仅针对有效年份，缺失年份不猜测，均分是训练期评分记录加权。类型与年代是分组后描述，不直接等于分组原因；不能推断未提供的剧情、时长、人口画像或客观电影质量。'},
                             {'role':'user','content':json.dumps({'question':text,'saved_evidence':evidence},ensure_ascii=False)}]})
                     response.raise_for_status()
                     answer = response.json()['choices'][0]['message'].get('content')

@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 from collections import defaultdict
+from itertools import islice, zip_longest
 
 import numpy as np
 
@@ -75,7 +76,7 @@ def build(dataset, movies, users, dependencies):
     return graph
 
 
-def projection(kg, min_support=5):
+def projection(kg, min_support=10, min_similarity=.2):
     import networkx as nx
     graph = nx.Graph()
     graph.add_nodes_from(int(mid) for mid, movie in kg['movies'].items() if movie['genres'])
@@ -94,9 +95,15 @@ def projection(kg, min_support=5):
     counts = np.asarray(matrix.sum(axis=0)).ravel()
     support = triu(matrix.T @ matrix, k=1).tocoo()
     for a, b, count in zip(support.row, support.col, support.data):
-        if count >= min_support:
-            graph.add_edge(nodes[a], nodes[b], weight=float(count / (counts[a] * counts[b]) ** .5), support=int(count))
-    graph.graph['projection_version'] = 'proj-' + fingerprint([kg['kg_version'], 'corating-cosine-v1', min_support])
+        weight = float(count / (counts[a] * counts[b]) ** .5)
+        if count >= min_support and weight >= min_similarity:
+            graph.add_edge(nodes[a], nodes[b], weight=weight, support=int(count))
+    version = [kg['kg_version'], 'corating-cosine-v1', min_support]
+    # Preserve historical fingerprints when no similarity threshold was applied.
+    if min_similarity > 0:
+        version = [kg['kg_version'], 'corating-cosine-v2', min_support, min_similarity]
+    graph.graph['projection_version'] = 'proj-' + fingerprint(version)
+    graph.graph['projection_parameters'] = {'min_support': min_support, 'min_similarity': min_similarity}
     return graph
 
 
@@ -133,18 +140,111 @@ def recommend(kg, graph, algorithm, user_id, top_n, exclusions):
             'metrics': {'candidate_count': len(rows)}, 'score_meaning': '训练期高分历史的相似度加权关联分数'}
 
 
+def analysis_scope(parameters):
+    kind = parameters.get('analysis_scope', 'all')
+    genre = parameters.get('scope_genre') if kind == 'genre' else None
+    if kind not in ('all', 'genre'):
+        raise ValueError('分析范围必须为 all 或 genre')
+    if kind == 'genre' and genre not in GENRES:
+        raise ValueError('类型分析范围需要有效的 scope_genre 电影类型')
+    return {'kind': kind, 'genre': genre}
+
+
+def scoped_projection(kg, kind, parameters, graph=None):
+    scope = analysis_scope(parameters) if kind == 'mining' else {'kind': 'all', 'genre': None}
+    # Stored tasks predating this field had no similarity cutoff.
+    thresholds = {'min_support': parameters['min_support'], 'min_similarity': parameters.get('min_similarity', 0)}
+    matching = graph is not None and graph.graph.get('projection_parameters', thresholds) == thresholds
+    if matching and graph.graph.get('analysis_scope', {'kind': 'all', 'genre': None}) == scope:
+        return graph
+    if not matching or 'analysis_scope' in graph.graph:
+        graph = projection(kg, **thresholds)
+    if scope['kind'] == 'genre':
+        graph = graph.subgraph([n for n in graph if scope['genre'] in kg['movies'][str(n)]['genres']]).copy()
+        graph.graph['projection_version'] = 'proj-' + fingerprint([graph.graph['projection_version'], scope])
+        graph.graph['analysis_scope'] = scope
+    if not len(graph):
+        raise ValueError('EMPTY_ANALYSIS_SCOPE: 分析范围内没有电影')
+    return graph
+
+
+def link_context(kg, graph, parameters):
+    """Resolve training-only personalization seeds without changing the projection."""
+    kind = parameters.get('topic_kind', 'genre')
+    target = None
+    ratings = {}
+    if kind == 'movie':
+        movie = parameters.get('movie_id')
+        if str(movie) not in kg['movies']:
+            raise ValueError('UNKNOWN_MOVIE: 目标电影不在当前图谱中')
+        target = {'movie_id': movie, 'title': kg['movies'][str(movie)]['title']}
+        candidates = {movie}
+    elif kind == 'user':
+        user = parameters.get('user_id')
+        if str(user) not in kg['users']:
+            raise ValueError('UNKNOWN_USER: 目标用户不在当前图谱中')
+        target = {'user_id': user}
+        ratings = {int(m): r for u, m, r, _ in kg['ratings'] if int(u) == user and r >= 4}
+        candidates = set(ratings)
+        if not candidates:
+            raise ValueError('INSUFFICIENT_HISTORY: 用户没有训练期评分不低于4分的电影')
+    elif kind == 'community':
+        candidates = set(parameters.get('topic_seeds', []))
+    elif kind == 'genre':
+        candidates = {n for n in graph if parameters.get('topic') in kg['movies'][str(n)]['genres']}
+    else:
+        raise ValueError('unsupported topic_kind')
+    seeds = sorted(n for n in candidates if n in graph and (kind not in ('movie', 'user') or graph.degree(n) > 0))
+    if not seeds:
+        if kind in ('movie', 'user'):
+            raise ValueError('NO_EFFECTIVE_CONNECTIONS: 目标电影或用户高分历史在当前投影中没有有效连接')
+        raise ValueError('EMPTY_TOPIC_SEEDS: specify a valid genre or community topic')
+    return {'kind': kind, 'target': target, 'seed_count': len(seeds),
+            'seed_movies': [{'movie_id': n, 'title': kg['movies'][str(n)]['title'],
+                             'weight': 1 / len(seeds), **({'rating': ratings[n]} if kind == 'user' else {})} for n in seeds],
+            'excluded_seed_count': len(candidates) - len(seeds),
+            'seed_rule': '训练期评分 >= 4 且在当前投影有连接，出发点等权' if kind == 'user' else '出发电影等权',
+            'history_split': 'train'}
+
+
+def community_subgraph(graph, communities):
+    """Display up to five large communities, without changing analysis results."""
+    selected = sorted(communities, key=lambda c: (-len(c['movies']), min(c['movies'])))[:5]
+    ranked = []
+    for community in selected:
+        strengths = dict(graph.subgraph(community['movies']).degree(weight='weight'))
+        ranked.append(sorted(community['movies'], key=lambda n: (-strengths[n], n)))
+    # Round-robin shares the budget; small communities release their unused places.
+    nodes = list(islice((n for row in zip_longest(*ranked) for n in row if n is not None), 30))
+    edges = [{'source': min(a, b), 'target': max(a, b), **data}
+             for a, b, data in graph.subgraph(nodes).edges(data=True)]
+    edges.sort(key=lambda edge: (edge['source'], edge['target']))
+    return {'nodes': nodes, 'edges': edges,
+            'sampling': {'method': '优先选规模最大的最多5个社区，按社区内加权连接强度降序轮流取样，最多30个节点；同分按电影ID升序。连线保留入选节点间的全部真实关系，含跨社区关系。',
+                         'total_nodes': len(graph), 'total_communities': len(communities),
+                         'selected_community_ids': [c['community_id'] for c in selected],
+                         'node_limit': 30, 'community_limit': 5}}
+
+
 def run(kg, kind, parameters, graph=None):
     import networkx as nx
     started = time.perf_counter()
-    if graph is None:
-        graph = projection(kg, parameters['min_support'])
+    graph = scoped_projection(kg, kind, parameters, graph)
     if not graph.number_of_edges():
-        raise ValueError('NO_EFFECTIVE_CONNECTIONS')
+        raise ValueError('NO_EFFECTIVE_CONNECTIONS: 分析范围内没有有效边，请降低最小支持度或扩大范围')
     choices = {'recommendation': ['item_item_cf', 'kg_content'], 'mining': ['louvain', 'spectral_kmeans'],
                'link-analysis': ['global_pagerank', 'topic_pagerank']}
     selected = choices[kind] if parameters['algorithm'] == 'all' else [parameters['algorithm']]
     if any(a not in choices[kind] for a in selected):
         raise ValueError('unsupported algorithm')
+    context = link_context(kg, graph, parameters) if kind == 'link-analysis' and (
+        'topic_pagerank' in selected or parameters.get('topic_kind') in ('movie', 'user')) else None
+    seeds = {m['movie_id'] for m in context['seed_movies']} if context else set()
+    related = set()
+    if context and context['kind'] in ('movie', 'user'):
+        for component in nx.connected_components(graph):
+            if seeds & component:
+                related.update(component)
     results = []
     for algorithm in selected:
         begin = time.perf_counter()
@@ -152,16 +252,18 @@ def run(kg, kind, parameters, graph=None):
             result = recommend(kg, graph, algorithm, parameters['user_id'], parameters['top_n'],
                                {'movies': parameters['exclude_movies'], 'genres': parameters['exclude_genres']})
         elif kind == 'link-analysis':
-            seeds = [n for n in graph if n in parameters.get('topic_seeds', [])] if parameters.get('topic_kind') == 'community' else [n for n in graph if parameters['topic'] in kg['movies'][str(n)]['genres']]
-            if algorithm == 'topic_pagerank' and not seeds:
-                raise ValueError('EMPTY_TOPIC_SEEDS: specify a valid genre topic')
             personalization = {n: float(n in seeds) for n in graph} if algorithm == 'topic_pagerank' else None
             try:
                 scores = nx.pagerank(graph, alpha=parameters['alpha'], personalization=personalization,
                                      tol=1e-8 / len(graph), max_iter=500, weight='weight')
             except nx.PowerIterationFailedConvergence:
                 raise ValueError('NOT_CONVERGED') from None
-            ranking = sorted(scores, key=lambda n: (-scores[n], n))[:parameters['top_n']]
+            candidates = set(graph)
+            if personalization and related:
+                candidates &= related
+            if context and context['kind'] == 'movie':
+                candidates.discard(parameters['movie_id'])
+            ranking = sorted(candidates, key=lambda n: (-scores[n], n))[:parameters['top_n']]
             popularity = defaultdict(int)
             for _, mid, rating, _ in kg['ratings']:
                 if rating >= 4:
@@ -169,8 +271,16 @@ def run(kg, kind, parameters, graph=None):
             baseline = sorted(graph, key=lambda n: (-popularity[n], n))
             ranks = {n: i + 1 for i, n in enumerate(baseline)}
             result = {'status': 'ready', 'ranking': [{'movie_id': n, 'title': kg['movies'][str(n)]['title'], 'score': scores[n], 'popularity_rank': ranks[n], 'rank_difference': ranks[n] - i - 1} for i, n in enumerate(ranking)],
-                      'metrics': {'score_sum': sum(scores.values()), 'seed_count': len(seeds) if personalization else len(graph)},
-                      'score_meaning': '网络随机游走的稳态访问概率；不代表电影质量或用户喜好'}
+                      'metrics': {'score_sum': sum(scores.values()), 'seed_count': len(seeds) if personalization else len(graph), 'candidate_count': len(candidates)},
+                      'ranking_role': 'target_association' if personalization and related else 'topic_importance' if personalization else 'global_reference',
+                      'candidate_rule': ('仅返回出发点可达的电影' if personalization and related else '全图电影') +
+                                        ('；排除目标电影本身' if context and context['kind'] == 'movie' else '') +
+                                        ('；保留并标记训练期已看电影' if context and context['kind'] == 'user' else ''),
+                      'score_meaning': ('从指定出发电影重启的随机游走稳态访问概率' if personalization else '全网随机游走的稳态访问概率，不随目标改变') + '；不代表电影质量或用户喜好'}
+            if context and context['kind'] == 'user':
+                seen = {int(m) for u, m, _, _ in kg['ratings'] if int(u) == parameters['user_id']}
+                for row in result['ranking']:
+                    row['seen_in_training'] = row['movie_id'] in seen
         else:
             connected = graph.subgraph([n for n in graph if graph.degree(n) > 0]).copy()
             if algorithm == 'louvain':
@@ -181,7 +291,7 @@ def run(kg, kind, parameters, graph=None):
                 nodes = sorted(connected)
                 k = parameters['n_clusters']
                 if k >= len(nodes):
-                    raise ValueError('n_clusters must be smaller than connected node count')
+                    raise ValueError(f'谱聚类社区数 K={k} 必须小于范围内有连接的节点数 {len(nodes)}')
                 laplacian = nx.normalized_laplacian_matrix(connected, nodelist=nodes)
                 _, vectors = eigsh(laplacian, k=k, which='SM', v0=np.ones(len(nodes)))
                 vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
@@ -191,10 +301,8 @@ def run(kg, kind, parameters, graph=None):
             result = {'status': 'ready', 'communities': [{'community_id': i, 'size': len(c), 'movies': sorted(c),
                        'representatives': sorted(c, key=lambda n: (-connected.degree(n, weight='weight'), n))[:10]} for i, c in enumerate(communities)],
                       'isolates': list(nx.isolates(graph)),
-                      'metrics': {'modularity': nx.community.modularity(connected, communities, weight='weight')},
-                      'subgraph': {'nodes': sorted(connected)[:30], 'edges': []}}
-            sample = set(result['subgraph']['nodes'])
-            result['subgraph']['edges'] = [{'source': a, 'target': b, **d} for a,b,d in connected.edges(data=True) if a in sample and b in sample]
+                      'metrics': {'modularity': nx.community.modularity(connected, communities, weight='weight')}}
+            result['subgraph'] = community_subgraph(graph, result['communities'])
             conductances = []
             volume = sum(dict(connected.degree(weight='weight')).values())
             membership = {n: i for i, community in enumerate(communities) for n in community}
@@ -210,10 +318,16 @@ def run(kg, kind, parameters, graph=None):
             result['metrics']['mean_conductance'] = float(np.mean([v for v in conductances if v is not None])) if any(v is not None for v in conductances) else None
             for community, conductance in zip(result['communities'], conductances):
                 community['conductance'] = conductance
+            from backend.graph.summaries import summarize_communities
+            result['community_summary_method'] = summarize_communities(kg, graph, result['communities'])
         results.append(result | {'algorithm': algorithm, 'elapsed_seconds': time.perf_counter() - begin})
     rank_sets = [set(r['movie_id'] for r in a.get('ranking', [])) for a in results]
     comparison = {'intersection_count': len(rank_sets[0] & rank_sets[1]), 'jaccard': len(rank_sets[0] & rank_sets[1]) / len(rank_sets[0] | rank_sets[1]) if rank_sets[0] | rank_sets[1] else None} if len(rank_sets) == 2 else None
     return {'kg_version': kg['kg_version'], 'projection_version': graph.graph['projection_version'], 'comparison': comparison,
+            'projection_parameters': {'min_support': parameters['min_support'], 'min_similarity': parameters.get('min_similarity', 0),
+                                      'default_basis': '默认10人及0.2为经验性初始设定，不是公认标准或验证集最优参数。'},
+            **({'link_context': context} if context else {}),
+            'analysis_scope': (analysis_scope(parameters) if kind == 'mining' else {'kind': 'all', 'genre': None}) | {'movie_count': len(graph)},
             'movie_titles': {str(n): kg['movies'][str(n)]['title'] for n in graph},
             'parameters': parameters, 'results': results, 'elapsed_seconds': time.perf_counter() - started,
             'graph_stats': {'nodes': len(graph), 'edges': graph.number_of_edges()},
