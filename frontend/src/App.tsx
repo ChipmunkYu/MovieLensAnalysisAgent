@@ -115,6 +115,23 @@ export default function App() {
 
   useEffect(() => { api.getDefaultRules().then(setRules).catch(() => {}) }, [])
   useEffect(() => {
+    const execute = async (event: Event) => {
+      if(running)return
+      const detail=(event as CustomEvent).detail
+      setSubmitting(true);setError('')
+      setHistory(current=>[...current,{role:'user',content:detail.title}])
+      try {
+        const next=await api.runGraphExperiment(detail.kind,detail.parameters)
+        setAnalysis(next);setTask(undefined);setResult(undefined);setArtifacts(next.artifacts??[])
+        setHistory(current=>upsertAnalysis(current,next))
+      } catch(error) {setError(String(error));setHistory(current=>[...current,{role:'assistant',content:String(error),tone:'error'}])}
+      finally {setSubmitting(false)}
+    }
+    window.addEventListener('graph-experiment',execute)
+    return ()=>window.removeEventListener('graph-experiment',execute)
+  },[running])
+
+  useEffect(() => {
     const user = analysis?.parameters?.user_id
     const topic = analysis?.parameters?.topic
     if (typeof user === 'number' && user > 0) setPromptUser(user)
@@ -375,7 +392,7 @@ export default function App() {
         {!task && !analysis ? <div className="resource-empty"><span><Icon name="folder" /></span><strong>尚无任务资源</strong><p>任务完成后，这里会按图表、结果文件和规则建立资源索引。</p></div> : <>
           <TreeFolder label="本次任务" node="task" level={1} open={expanded.has('task')} onToggle={toggle} />
           {expanded.has('task') && <div role="group">
-            {analysis && <TreeItem label={analysis.task_type.startsWith('graph_') ? ({graph_build:'知识图谱与来源',graph_recommendation:'推荐排序与证据',graph_mining:'电影社区与子图','graph_link-analysis':'节点重要性排序'} as Record<string,string>)[analysis.task_type] : analysis.task_type === 'classification' ? '分类结果与模型指标' : analysis.task_type === 'clustering' ? '用户群体与画像' : '降维坐标与聚类对照'} icon="chart" level={2} active={false} onClick={() => document.getElementById(`graph-result-${analysis.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />}
+            {analysis && <TreeItem label={analysis.task_type.startsWith('graph_') ? ({graph_build:'知识图谱与来源',graph_recommendation:'推荐排序与证据',graph_mining:'电影社区与子图','graph_link-analysis':'节点重要性排序',graph_validation:'验证期指标',graph_tuning:'调参轨迹',graph_freeze:'冻结配置',graph_test:'最终测试报告'} as Record<string,string>)[analysis.task_type] : analysis.task_type === 'classification' ? '分类结果与模型指标' : analysis.task_type === 'clustering' ? '用户群体与画像' : '降维坐标与聚类对照'} icon="chart" level={2} active={false} onClick={() => document.getElementById(`graph-result-${analysis.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />}
             {scores.length > 0 && <><TreeFolder label="图表" node="charts" level={2} open={expanded.has('charts')} onToggle={toggle} />{expanded.has('charts') && <TreeItem label="清洗前后五维对比" icon="chart" level={3} active={selection?.type === 'scores'} onClick={() => select({ type: 'scores' })} />}</>}
             {artifacts.length > 0 && <><TreeFolder label="结果文件" node="files" level={2} open={expanded.has('files')} onToggle={toggle} />{expanded.has('files') && artifacts.map((artifact, index) => { const href = artifact.download_url ?? artifact.url; return <a className="tree-row tree-link" role="treeitem" aria-level={3} style={{ '--level': 3 } as React.CSSProperties} key={artifact.id ?? `${artifact.name}-${index}`} href={href ? api.resolveUrl(href) : undefined} target={href ? '_blank' : undefined} rel="noreferrer" aria-disabled={!href} title={artifact.name}><span className="tree-spacer" /><Icon name="file" /><span className="tree-name">{artifact.name}</span></a> })}</>}
             {hasReportResources && <><TreeFolder label="规则与报告" node="rules" level={2} open={expanded.has('rules')} onToggle={toggle} />{expanded.has('rules') && <div role="group">

@@ -133,10 +133,11 @@ def recommend(kg, graph, algorithm, user_id, top_n, exclusions):
             'metrics': {'candidate_count': len(rows)}, 'score_meaning': '训练期高分历史的相似度加权关联分数'}
 
 
-def run(kg, kind, parameters):
+def run(kg, kind, parameters, graph=None):
     import networkx as nx
     started = time.perf_counter()
-    graph = projection(kg, parameters['min_support'])
+    if graph is None:
+        graph = projection(kg, parameters['min_support'])
     if not graph.number_of_edges():
         raise ValueError('NO_EFFECTIVE_CONNECTIONS')
     choices = {'recommendation': ['item_item_cf', 'kg_content'], 'mining': ['louvain', 'spectral_kmeans'],
@@ -151,7 +152,7 @@ def run(kg, kind, parameters):
             result = recommend(kg, graph, algorithm, parameters['user_id'], parameters['top_n'],
                                {'movies': parameters['exclude_movies'], 'genres': parameters['exclude_genres']})
         elif kind == 'link-analysis':
-            seeds = [n for n in graph if parameters['topic'] in kg['movies'][str(n)]['genres']]
+            seeds = [n for n in graph if n in parameters.get('topic_seeds', [])] if parameters.get('topic_kind') == 'community' else [n for n in graph if parameters['topic'] in kg['movies'][str(n)]['genres']]
             if algorithm == 'topic_pagerank' and not seeds:
                 raise ValueError('EMPTY_TOPIC_SEEDS: specify a valid genre topic')
             personalization = {n: float(n in seeds) for n in graph} if algorithm == 'topic_pagerank' else None
@@ -161,7 +162,13 @@ def run(kg, kind, parameters):
             except nx.PowerIterationFailedConvergence:
                 raise ValueError('NOT_CONVERGED') from None
             ranking = sorted(scores, key=lambda n: (-scores[n], n))[:parameters['top_n']]
-            result = {'status': 'ready', 'ranking': [{'movie_id': n, 'title': kg['movies'][str(n)]['title'], 'score': scores[n]} for n in ranking],
+            popularity = defaultdict(int)
+            for _, mid, rating, _ in kg['ratings']:
+                if rating >= 4:
+                    popularity[int(mid)] += 1
+            baseline = sorted(graph, key=lambda n: (-popularity[n], n))
+            ranks = {n: i + 1 for i, n in enumerate(baseline)}
+            result = {'status': 'ready', 'ranking': [{'movie_id': n, 'title': kg['movies'][str(n)]['title'], 'score': scores[n], 'popularity_rank': ranks[n], 'rank_difference': ranks[n] - i - 1} for i, n in enumerate(ranking)],
                       'metrics': {'score_sum': sum(scores.values()), 'seed_count': len(seeds) if personalization else len(graph)},
                       'score_meaning': '网络随机游走的稳态访问概率；不代表电影质量或用户喜好'}
         else:
@@ -188,8 +195,25 @@ def run(kg, kind, parameters):
                       'subgraph': {'nodes': sorted(connected)[:30], 'edges': []}}
             sample = set(result['subgraph']['nodes'])
             result['subgraph']['edges'] = [{'source': a, 'target': b, **d} for a,b,d in connected.edges(data=True) if a in sample and b in sample]
+            conductances = []
+            volume = sum(dict(connected.degree(weight='weight')).values())
+            membership = {n: i for i, community in enumerate(communities) for n in community}
+            cuts = defaultdict(float)
+            for a, b, data in connected.edges(data=True):
+                if membership[a] != membership[b]:
+                    cuts[membership[a]] += data['weight']; cuts[membership[b]] += data['weight']
+            for i, community in enumerate(communities):
+                inside = sum(connected.degree(n, weight='weight') for n in community)
+                cut = cuts[i]
+                denominator = min(inside, volume - inside)
+                conductances.append(cut / denominator if denominator > 0 else None)
+            result['metrics']['mean_conductance'] = float(np.mean([v for v in conductances if v is not None])) if any(v is not None for v in conductances) else None
+            for community, conductance in zip(result['communities'], conductances):
+                community['conductance'] = conductance
         results.append(result | {'algorithm': algorithm, 'elapsed_seconds': time.perf_counter() - begin})
-    return {'kg_version': kg['kg_version'], 'projection_version': graph.graph['projection_version'],
+    rank_sets = [set(r['movie_id'] for r in a.get('ranking', [])) for a in results]
+    comparison = {'intersection_count': len(rank_sets[0] & rank_sets[1]), 'jaccard': len(rank_sets[0] & rank_sets[1]) / len(rank_sets[0] | rank_sets[1]) if rank_sets[0] | rank_sets[1] else None} if len(rank_sets) == 2 else None
+    return {'kg_version': kg['kg_version'], 'projection_version': graph.graph['projection_version'], 'comparison': comparison,
             'movie_titles': {str(n): kg['movies'][str(n)]['title'] for n in graph},
             'parameters': parameters, 'results': results, 'elapsed_seconds': time.perf_counter() - started,
             'graph_stats': {'nodes': len(graph), 'edges': graph.number_of_edges()},

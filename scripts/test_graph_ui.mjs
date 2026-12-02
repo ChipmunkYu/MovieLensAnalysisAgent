@@ -38,6 +38,12 @@ try {
       const result={kg_version:'kg-fixture',projection_version:'proj-fixture',parameters:{user_id:1},movie_titles:{1:'Test Movie'},results:algorithms.map(algorithm=>({algorithm,status:'ready',elapsed_seconds:.01,metrics:type==='mining'?{modularity:.3}:{candidate_count:1},...(type==='mining'?{communities:[{community_id:0,size:1,movies:[1],representatives:[1]}],isolates:[],subgraph:{nodes:[1],edges:[]}}:{ranking:[{movie_id:2,title:'Recommended Movie',score:.125,...(type==='recommendation'?{evidence:[{movie_id:1,rating:5,weight:.25,genres:['Drama']}]}:{})}]} )}))}
       const task={id,task_type:`graph_${type}`,status:'succeeded',result,artifacts:[]};tasks.set(id,task)
       body={reply:'已创建真实算法调用任务',task_id:id,data:{...task,status:'queued',result:undefined}}
+    } else if(['/api/graph/validation','/api/graph/tuning','/api/graph/freeze','/api/graph/test'].includes(path)) {
+      const phase=path.split('/').at(-1), id=`task-${tasks.size}`,parameters=route.request().postDataJSON()
+      const previous=tasks.get(parameters.source_task_id)
+      const result={...previous.result,phase,parameters,selected_config:parameters,evaluation:{split:phase==='test'?'test':'validation',evaluated_users:1,eligible_users:1,k:10},search_log:[],selection_reason:'fixture validation'}
+      const task={id,task_type:`graph_${phase}`,status:'succeeded',result,parameters,artifacts:[]};tasks.set(id,task)
+      body={...task,status:'queued',result:undefined}
     } else if(path.startsWith('/api/graph/tasks/')) body=tasks.get(path.split('/').at(-1))
     else throw Error(`Unexpected API: ${path}`)
     await route.fulfill({json:body})
@@ -70,6 +76,13 @@ try {
   await quick.getByRole('button',{name:'知识图谱',exact:true}).click()
   assert.equal(await page.locator('textarea').inputValue(),'查看知识图谱')
   assert.equal(await page.locator('textarea').evaluate(element=>element===document.activeElement),true)
+  await page.locator('.graph-result').last().getByRole('button',{name:'验证期评价',exact:true}).click()
+  await page.locator('.graph-result').last().getByText('执行完成',{exact:true}).waitFor()
+  await page.locator('.graph-result').last().getByRole('button',{name:'冻结选定配置',exact:true}).click()
+  await page.locator('.graph-result').last().getByText('执行完成',{exact:true}).waitFor()
+  await page.locator('.graph-result').last().getByRole('button',{name:'执行最终测试',exact:true}).click()
+  await page.locator('.graph-result').last().getByText('执行完成',{exact:true}).waitFor()
+  assert.equal(tasks.size,6)
   assert.equal(errors.length,0,errors.join('\n'))
   await page.screenshot({path:'../.pytest-graph-ui-desktop.png',fullPage:true})
   await page.setViewportSize({width:390,height:844})

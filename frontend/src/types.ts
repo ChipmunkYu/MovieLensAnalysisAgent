@@ -8,7 +8,7 @@ export interface AgentMessageResponse {
 
 export interface AnalysisEnvelope {
   id: string
-  task_type: 'classification' | 'clustering' | 'dimensionality_reduction' | 'graph_build' | 'graph_recommendation' | 'graph_mining' | 'graph_link-analysis'
+  task_type: 'classification' | 'clustering' | 'dimensionality_reduction' | 'graph_build' | 'graph_recommendation' | 'graph_mining' | 'graph_link-analysis' | 'graph_validation' | 'graph_tuning' | 'graph_freeze' | 'graph_test'
   status: TaskStatus
   stage?: string
   progress?: number

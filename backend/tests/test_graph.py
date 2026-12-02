@@ -149,7 +149,9 @@ def test_chat_graph_commands_with_context(tmp_path, monkeypatch):
         _, second = route(session, AgentMessage(message='发现电影社区，3个社区', task_id=first['id']))
         assert second['id'] != first['id']
         assert second['parameters']['n_clusters'] == 3
+        assert second['parameters']['target_task'] == 'mining'
         _, third = route(session, AgentMessage(message='分析电影节点重要性，主题 Comedy', task_id=second['id']))
         assert third['parameters']['topic'] == 'Comedy'
+        assert third['parameters']['target_task'] == 'link-analysis'
         assert work_analysis_once(session) is None
     engine.dispose()

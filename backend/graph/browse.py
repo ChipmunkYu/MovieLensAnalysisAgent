@@ -47,6 +47,8 @@ def neighborhood(session, kg_id=None, kind='user', query='', limit=45, min_ratin
             nodes[key] = {'id': key, 'kind': entity, 'entity_id': identifier,
                           'label': f'用户 {identifier}' if entity == 'user' else attrs.get('title', identifier),
                           'attributes': attrs, 'source': kg['source'], 'catalog_sources': kg['catalog_sources']}
+            if entity == 'user':
+                nodes[key]['attributes'] = dict(attrs) | {'derived': [r for r in kg.get('derived', []) if str(r.get('user_id')) == str(identifier)]}
         return key
 
     focus = node(kind, query)

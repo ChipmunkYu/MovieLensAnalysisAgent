@@ -38,6 +38,7 @@ export const api = {
     const data = await request<RuleSet | RuleSet['rules']>('/api/rules/default')
     return Array.isArray(data) ? { rules: data } : data
   },
+  runGraphExperiment: (kind: string, payload: unknown) => request<AnalysisEnvelope>(`/api/graph/${encodeURIComponent(kind)}`, {method:'POST',body:JSON.stringify(payload)}),
   runClassification: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/classification', { method: 'POST', body: JSON.stringify(payload) }),
   runClustering: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/clustering', { method: 'POST', body: JSON.stringify(payload) }),
   runReduction: (payload: unknown) => request<AnalysisEnvelope>('/api/analysis/reduction', { method: 'POST', body: JSON.stringify(payload) }),

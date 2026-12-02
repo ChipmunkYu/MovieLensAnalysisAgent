@@ -41,6 +41,12 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class GraphTestLock(Base):
+    __tablename__ = 'graph_test_locks'
+    freeze_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    test_task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, unique=True)
+
+
 class Task(Base):
     __tablename__ = "tasks"
 

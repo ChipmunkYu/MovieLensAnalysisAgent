@@ -283,3 +283,9 @@ svg { width: 19px; height: 19px; flex: 0 0 auto; }
 .kg-community figcaption { color:var(--muted); font-size:10px; }
 @media(max-width:1100px) { .kg-algorithms { grid-template-columns:1fr; } .graph-result .kg-canvas-layout { grid-template-columns:1fr; } .graph-result .kg-inspector { border-left:0; border-top:1px solid var(--line); max-height:300px; } }
 @media(max-width:650px) { .kg-status { padding:10px; flex-wrap:wrap; } .kg-overlay { padding:12px; } .kg-canvas-layout { grid-template-columns:1fr; } .kg-inspector { border-left:0; border-top:1px solid var(--line); max-height:300px; } .graph-result { padding:16px; } .graph-suggestions>button { grid-template-columns:72px 1fr 12px; padding:10px; } }
+
+.kg-experiment-actions { padding:14px; background:var(--soft); border-radius:8px; margin:12px 0; }
+.kg-experiment-actions label { display:inline-flex; align-items:center; gap:8px; margin:6px 12px 6px 0; }
+.kg-experiment-actions input { width:130px; padding:6px; border:1px solid var(--line); border-radius:5px; }
+.kg-experiment-actions button { margin:6px 8px 6px 0; }
+.kg-experiment-actions small { display:block; color:var(--muted); }

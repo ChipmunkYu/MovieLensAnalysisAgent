@@ -62,6 +62,9 @@ def resolve_analysis_input(session: Session, explicit: str | None) -> str:
 
 def call_tool(session: Session, name: str, args: dict) -> dict | list:
     from backend.graph.service import GraphRequest, create as create_graph, ready, snapshot
+    experiment_tools = {'validate_graph_task': 'validation', 'tune_graph_task': 'tuning', 'freeze_graph_config': 'freeze', 'evaluate_graph_test': 'test'}
+    if name in experiment_tools:
+        return create_graph(session, experiment_tools[name], GraphRequest.model_validate(args))
     graph_tools = {'recommend_item_cf': ('recommendation', 'item_item_cf'), 'recommend_kg_content': ('recommendation', 'kg_content'),
                    'mine_louvain': ('mining', 'louvain'), 'mine_spectral_kmeans': ('mining', 'spectral_kmeans'),
                    'rank_global_pagerank': ('link-analysis', 'global_pagerank'), 'rank_topic_pagerank': ('link-analysis', 'topic_pagerank')}
@@ -451,6 +454,8 @@ def model_route(session: Session, request: AgentMessage, task: Task | AnalysisTa
         'rank_global_pagerank': ('全局 PageRank 节点重要性', {'top_n': {'type': 'integer'}}, []),
         'rank_topic_pagerank': ('类型主题 PageRank；必须指定真实类型', {'topic': {'type': 'string'}, 'top_n': {'type': 'integer'}}, ['topic']),
     }
+    for name, description in [('validate_graph_task','在验证期评价图算法，返回真实离线指标'),('tune_graph_task','只在验证期搜索参数并记录轨迹'),('freeze_graph_config','冻结成功验证或调参结果'),('evaluate_graph_test','用冻结配置执行一次性最终测试')]:
+        graph_specs[name] = (description, {'source_task_id': {'type':'string'}, 'kg_id': {'type':'string'}, 'target_task': {'type':'string'}, 'max_users': {'type':'integer'}, 'topic': {'type':'string'}}, ['source_task_id'] if name in ('freeze_graph_config','evaluate_graph_test') else ['target_task'])
     specs.update(graph_specs)
     for name, (description, properties, required) in specs.items():
         if name in ("predict_rating_class", "run_user_clustering", "run_dimensionality_reduction"):
@@ -572,6 +577,42 @@ def route(session: Session, request: AgentMessage) -> tuple[str, dict | list]:
     if request.task_id:
         graph_current = session.get(AnalysisTask, request.task_id)
         if graph_current and graph_current.task_type.startswith('graph_'):
+            operations = {'验证评价':'validation', '评价当前任务':'validation', '搜索参数':'tuning', '冻结配置':'freeze', '执行最终测试':'test'}
+            if text in operations:
+                kind = operations[text]
+                parameters = dict(graph_current.parameters or {})
+                parameters['target_task'] = parameters.get('target_task') if graph_current.task_type in ('graph_validation','graph_tuning','graph_freeze','graph_test') else graph_current.task_type.removeprefix('graph_')
+                parameters['source_task_id'] = graph_current.id
+                try:
+                    return '已创建实验任务，结果将在对话中更新。', create_graph(session, kind, GraphRequest.model_validate(parameters))
+                except ValueError as exc:
+                    return str(exc), snapshot(graph_current)
+            changed = re.fullmatch(r'(?:把)?返回数量改为\s*(\d+)', text)
+            if changed and graph_current.task_type in ('graph_recommendation','graph_link-analysis'):
+                parameters = dict(graph_current.parameters or {}) | {'top_n': int(changed[1])}
+                return '已沿用原图谱和参数创建新实验。', create_graph(session, graph_current.task_type.removeprefix('graph_'), GraphRequest.model_validate(parameters))
+            if graph_current.result and model_configured() and any(word in text for word in ('为什么','依据','解释','指标','差异','含义')):
+                saved = graph_current.result
+                evidence = {key: saved.get(key) for key in ('kg_version','projection_version','parameters','evaluation','selected_config','selection_reason','resources')}
+                evidence['results'] = []
+                for item in saved.get('results', []):
+                    sample = {key: value for key, value in item.items() if key not in ('ranking','communities','subgraph')}
+                    sample['ranking'] = [{**row, 'evidence': row.get('evidence', [])[:3]} for row in item.get('ranking', [])[:10]]
+                    sample['communities'] = [{key: value for key, value in row.items() if key != 'movies'} for row in item.get('communities', [])[:10]]
+                    evidence['results'].append(sample)
+                try:
+                    response = httpx.post(os.environ['MODEL_BASE_URL'].rstrip('/') + '/chat/completions',
+                        headers={'Authorization': f"Bearer {os.environ['MODEL_API_KEY']}"}, timeout=30,
+                        json={'model':os.environ['MODEL_NAME'], 'thinking':{'type':'disabled'}, 'messages':[
+                            {'role':'system','content':'只解释已登记的图任务证据，不执行操作。不编造未生成指标；摘要未包含的信息明确说明。区分验证和测试，结构重要性不等于质量，相关性不等于因果。'},
+                            {'role':'user','content':json.dumps({'question':text,'saved_evidence':evidence},ensure_ascii=False)}]})
+                    response.raise_for_status()
+                    answer = response.json()['choices'][0]['message'].get('content')
+                    if not isinstance(answer, str) or not answer.strip():
+                        raise ValueError('empty model explanation')
+                    return plain_text_reply(answer[:8192]), snapshot(graph_current)
+                except Exception:
+                    return '模型解释暂不可用；以下仍展示已保存的实际结果，不会创建新任务或补造指标。', snapshot(graph_current)
             return '以下为当前图任务已登记的结果和证据；如需新实验，请发送完整任务指令。', snapshot(graph_current)
     task = None
     if request.task_id:
