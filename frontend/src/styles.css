@@ -289,3 +289,19 @@ svg { width: 19px; height: 19px; flex: 0 0 auto; }
 .kg-experiment-actions input { width:130px; padding:6px; border:1px solid var(--line); border-radius:5px; }
 .kg-experiment-actions button { margin:6px 8px 6px 0; }
 .kg-experiment-actions small { display:block; color:var(--muted); }
+
+.community-scope-picker { position:fixed; z-index:30; overflow:auto; overscroll-behavior:contain; padding:6px; border:1px solid #cbd8ce; border-radius:10px; background:#fbfcf9; color:var(--ink); box-shadow:0 8px 28px rgba(20,54,43,.16); font-size:12px; line-height:1.4; }
+.community-scope-heading { padding:4px 6px 7px; color:var(--muted); font-size:10px; }
+.community-scope-picker button { padding:8px 7px; border:0; border-radius:5px; background:transparent; color:var(--green-dark); cursor:pointer; font-size:12px; text-align:left; }
+.community-scope-options { display:grid; gap:2px; }
+.community-scope-options button { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.community-scope-options span { color:var(--muted); font-size:10px; }
+.community-scope-picker button:hover, .community-scope-picker button:focus-visible { background:#e2ecdf; }
+.community-scope-picker :focus-visible { outline:2px solid #347964; outline-offset:-2px; }
+.community-scope-picker form { display:grid; gap:8px; padding:0 3px 3px; }
+.community-scope-picker label { display:grid; grid-template-columns:52px minmax(0,1fr); align-items:center; gap:6px; font-size:11px; color:var(--muted); }
+.community-scope-picker select { width:100%; min-width:0; padding:6px 3px; border:1px solid var(--line); border-radius:5px; background:white; color:var(--ink); font:inherit; }
+.community-scope-footer { display:flex; justify-content:space-between; gap:6px; }
+.community-scope-footer button[type=submit] { background:var(--green); color:white; }
+.community-scope-footer button[type=submit]:hover { background:var(--green-dark); }
+.community-scope-picker button:disabled, .graph-suggestions>button:disabled { opacity:.45; cursor:not-allowed; }

@@ -247,6 +247,7 @@ export default function App() {
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (event.target !== event.currentTarget) return
     const message = prompt.trim()
     if (!message || running) return
     const currentTaskId = activeTaskId
@@ -326,7 +327,7 @@ export default function App() {
       <div ref={stream} className="chat-stream">
         <section className="welcome assistant-message">
           <div className="avatar"><Icon name="spark" /></div>
-          <div className="message-body"><p className="message-label">MovieLens Agent</p><h1>从数据出发，探索电影之间的联系。</h1><p>浏览知识图谱，或选择一个问题，在下方修改后发送。推荐、社区和节点排序都来自实际调用。</p><GraphSuggestions onPrompt={text=>{setPrompt(text);document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}} /></div>
+          <div className="message-body"><p className="message-label">MovieLens Agent</p><h1>从数据出发，探索电影之间的联系。</h1><p>浏览知识图谱，或选择一个问题，在下方修改后发送。推荐、社区和节点排序都来自实际调用。</p><GraphSuggestions disabled={running} onPrompt={text=>{setPrompt(text);document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}} /></div>
         </section>
 
         {history.map((entry, index) => entry.role === 'analysis'

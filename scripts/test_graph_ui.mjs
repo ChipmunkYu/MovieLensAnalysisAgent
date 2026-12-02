@@ -30,14 +30,14 @@ try {
     if(path==='/api/kg/status') body=ready
     else if(path==='/api/kg/neighborhood') {calls.push(route.request().url());body=neighborhood}
     else if(path==='/api/rules/default') body={version:'test',rules:[]}
-    else if(path==='/api/agent/messages') {
-      const request=route.request().postDataJSON();calls.push(request.message)
-      const type=request.message.includes('社区')?'mining':request.message.includes('重要性')?'link-analysis':'recommendation'
+    else if(path==='/api/agent/messages'||path==='/api/graph/mining') {
+      const request=route.request().postDataJSON();calls.push(request.message??request)
+      const type=path==='/api/graph/mining'?'mining':request.message.includes('重要性')?'link-analysis':'recommendation'
       const id=`task-${tasks.size}`
       const algorithms=type==='mining'?['louvain','spectral_kmeans']:type==='link-analysis'?['global_pagerank','topic_pagerank']:['item_item_cf','kg_content']
       const result={kg_version:'kg-fixture',projection_version:'proj-fixture',parameters:{user_id:1},movie_titles:{1:'Test Movie'},results:algorithms.map(algorithm=>({algorithm,status:'ready',elapsed_seconds:.01,metrics:type==='mining'?{modularity:.3}:{candidate_count:1},...(type==='mining'?{communities:[{community_id:0,size:1,movies:[1],representatives:[1]}],isolates:[],subgraph:{nodes:[1],edges:[]}}:{ranking:[{movie_id:2,title:'Recommended Movie',score:.125,...(type==='recommendation'?{evidence:[{movie_id:1,rating:5,weight:.25,genres:['Drama']}]}:{})}]} )}))}
       const task={id,task_type:`graph_${type}`,status:'succeeded',result,artifacts:[]};tasks.set(id,task)
-      body={reply:'已创建真实算法调用任务',task_id:id,data:{...task,status:'queued',result:undefined}}
+      body=path==='/api/graph/mining'?{...task,status:'queued',result:undefined}:{reply:'已创建真实算法调用任务',task_id:id,data:{...task,status:'queued',result:undefined}}
     } else if(['/api/graph/validation','/api/graph/tuning','/api/graph/freeze','/api/graph/test'].includes(path)) {
       const phase=path.split('/').at(-1), id=`task-${tasks.size}`,parameters=route.request().postDataJSON()
       const previous=tasks.get(parameters.source_task_id)
@@ -61,7 +61,11 @@ try {
   console.log('Graph interactions passed');
   for(const title of ['电影推荐','电影社区','节点重要性']) {
     await page.locator('.graph-suggestions button').filter({hasText:title}).click()
-    await page.locator('textarea').press('Enter')
+    if(title==='电影社区') {
+      const picker=page.getByRole('dialog',{name:'电影社区分析范围'})
+      assert.equal(await picker.locator('select').count(),0)
+      await picker.getByRole('button',{name:/全部电影/}).click()
+    } else await page.locator('textarea').press('Enter')
     await page.locator('.graph-result').last().getByText('执行完成',{exact:true}).waitFor()
   }
   await page.locator('.graph-result').first().getByText('查看图谱路径与依据（1）',{exact:true}).first().click()
@@ -72,7 +76,11 @@ try {
   assert.match(await page.locator('textarea').inputValue(),/为用户 1 推荐10部电影/)
   assert.equal(tasks.size,3,'快捷提示只填入草稿，不能自动提交')
   await quick.getByRole('button',{name:'电影社区',exact:true}).click()
-  assert.equal(await page.locator('textarea').inputValue(),'发现电影社区，5个社区')
+  const picker=page.getByRole('dialog',{name:'电影社区分析范围'})
+  await picker.getByRole('button',{name:/指定类型/}).click()
+  assert.equal(await picker.locator('select').count(),2)
+  await page.keyboard.press('Escape')
+  assert.equal(tasks.size,3,'仅打开范围选择不能创建任务')
   await quick.getByRole('button',{name:'知识图谱',exact:true}).click()
   assert.equal(await page.locator('textarea').inputValue(),'查看知识图谱')
   assert.equal(await page.locator('textarea').evaluate(element=>element===document.activeElement),true)
